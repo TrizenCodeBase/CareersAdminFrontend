@@ -2,7 +2,7 @@ import { ReactNode, useState, useEffect } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { Button } from '@/components/ui/button';
-import { LogOut, LayoutDashboard, FileText, Mail, Upload, ChevronRight, Briefcase, Trash2 } from 'lucide-react';
+import { LogOut, LayoutDashboard, FileText, Mail, Upload, ChevronRight, ChevronDown, Briefcase, Trash2, MessageSquareText } from 'lucide-react';
 import trizenLogo from '../../assets/trizenlogo.png';
 
 interface LayoutProps {
@@ -22,6 +22,11 @@ export default function Layout({ children }: LayoutProps) {
   const location = useLocation();
 
   const [now, setNow] = useState(new Date());
+  const [isCareersPortalOpen, setIsCareersPortalOpen] = useState(
+    location.pathname.startsWith('/applications') ||
+    location.pathname === '/jobs' ||
+    location.pathname === '/email-notifications'
+  );
 
   useEffect(() => {
     const timer = setInterval(() => setNow(new Date()), 60_000);
@@ -41,7 +46,9 @@ export default function Layout({ children }: LayoutProps) {
     to: string,
     label: string,
     icon: ReactNode,
-    exact = true
+    exact = true,
+    nested = false,
+    disabled = false
   ) => {
     const isActive = exact
       ? location.pathname === to
@@ -53,11 +60,13 @@ export default function Layout({ children }: LayoutProps) {
     return (
       <Link
         to={to}
-        className={`group relative flex items-center gap-3 px-4 py-2.5 rounded-lg mb-1 text-sm font-medium transition-all duration-150 ${
+        aria-current={isActive ? 'page' : undefined}
+        tabIndex={disabled ? -1 : undefined}
+        className={`group relative flex items-center gap-3 rounded-lg mb-1 py-2.5 text-sm font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/40 ${
           isActive
-            ? 'bg-brand-primary/10 text-brand-primary border-l-[3px] border-brand-primary pl-[13px]'
-            : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900 border-l-[3px] border-transparent pl-[13px]'
-        }`}
+            ? 'border-l-[3px] border-brand-primary bg-brand-primary/10 pl-[13px] text-brand-primary'
+            : 'border-l-[3px] border-transparent pl-[13px] text-gray-600 hover:bg-gray-100 hover:text-gray-900'
+        } ${nested ? 'px-3' : 'px-4'}`}
       >
         <span className={`shrink-0 ${isActive ? 'text-brand-primary' : 'text-gray-400 group-hover:text-gray-600'}`}>
           {icon}
@@ -70,6 +79,10 @@ export default function Layout({ children }: LayoutProps) {
   const userInitial = user?.firstName
     ? user.firstName.charAt(0).toUpperCase()
     : '?';
+  const isCareersPortalActive =
+    location.pathname.startsWith('/applications') ||
+    location.pathname === '/jobs' ||
+    location.pathname === '/email-notifications';
 
   // Build breadcrumb segments from pathname
   const segments = location.pathname.split('/').filter(Boolean);
@@ -86,30 +99,66 @@ export default function Layout({ children }: LayoutProps) {
       {/* Sidebar */}
       <aside className="fixed left-0 top-0 h-full w-64 bg-white border-r border-gray-200 shadow-[2px_0_8px_0_rgba(0,0,0,0.04)] flex flex-col">
 
-        {/* Brand area — subtle gradient */}
-        <div className="flex items-center gap-3 px-5 py-5 border-b border-gray-100 bg-gradient-to-br from-[#03045E] to-[#0077B6]">
-          <div className="min-w-0">
-            <img src={trizenLogo} alt="Trizen" className="h-8 w-36 object-contain object-left" />
-            <p className="mt-1 text-[11px] leading-tight text-blue-200">Careers Admin Panel</p>
+        {/* Brand area */}
+        <div className="relative overflow-hidden border-b border-white/10 bg-gradient-to-br from-[#03045E] via-[#052A72] to-[#0077B6] px-5 py-5">
+          <div className="pointer-events-none absolute -right-10 -top-12 h-32 w-32 rounded-full bg-cyan-300/10 blur-2xl" />
+          <div className="relative">
+            <img src={trizenLogo} alt="Trizen" className="h-10 w-44 object-contain object-left" />
+            <div className="mt-3 flex items-center gap-2">
+              <span className="h-1.5 w-1.5 rounded-full bg-cyan-300 shadow-[0_0_8px_rgba(103,232,249,0.8)]" />
+              <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-blue-100">
+                Main Admin Portal
+              </p>
+            </div>
           </div>
         </div>
 
         {/* Nav */}
-        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-0.5">
-          <p className="px-4 mb-2 text-[10px] font-semibold uppercase tracking-widest text-gray-400">
-            Main
+        <nav aria-label="Main navigation" className="flex-1 overflow-y-auto px-3 py-5">
+          <p className="mb-2 px-3 text-[10px] font-semibold uppercase tracking-[0.16em] text-gray-400">
+            Workspace
           </p>
           {navItem('/dashboard', 'Dashboard', <LayoutDashboard className="h-4 w-4" />)}
-          {navItem('/applications', 'Applications', <FileText className="h-4 w-4" />, false)}
-          {navItem('/applications/bin', 'Bin', <Trash2 className="h-4 w-4" />)}
-          {navItem('/jobs', 'Job Management', <Briefcase className="h-4 w-4" />)}
+          <button
+            type="button"
+            aria-expanded={isCareersPortalOpen}
+            aria-controls="careers-portal-navigation"
+            onClick={() => setIsCareersPortalOpen((open) => !open)}
+            className={`group mt-1 flex w-full items-center justify-between rounded-lg border-l-[3px] px-[13px] py-2.5 text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/40 ${
+              isCareersPortalActive
+                ? 'border-brand-primary bg-brand-primary/10 text-brand-primary'
+                : 'border-transparent text-gray-600 hover:bg-gray-100 hover:text-gray-900'
+            }`}
+          >
+            <span className="flex items-center gap-3">
+              <Briefcase className={`h-4 w-4 ${isCareersPortalActive ? 'text-brand-primary' : 'text-gray-400 group-hover:text-gray-600'}`} />
+              Careers Portal
+            </span>
+            <ChevronDown className={`h-4 w-4 transition-transform duration-300 ease-in-out ${isCareersPortalOpen ? 'rotate-180' : ''}`} />
+          </button>
+          <div
+            id="careers-portal-navigation"
+            aria-hidden={!isCareersPortalOpen}
+            className={`ml-3 mt-1 overflow-hidden border-l border-gray-200 pl-2 transition-[max-height,opacity,transform] duration-300 ease-in-out ${
+              isCareersPortalOpen
+                ? 'max-h-56 translate-y-0 opacity-100'
+                : 'pointer-events-none max-h-0 -translate-y-1 opacity-0'
+            }`}
+          >
+            {navItem('/applications', 'Applications', <FileText className="h-4 w-4" />, false, true, !isCareersPortalOpen)}
+            {navItem('/applications/bin', 'Bin', <Trash2 className="h-4 w-4" />, true, true, !isCareersPortalOpen)}
+            {navItem('/jobs', 'Job Management', <Briefcase className="h-4 w-4" />, true, true, !isCareersPortalOpen)}
+            {navItem('/email-notifications', 'Email Notifications', <Mail className="h-4 w-4" />, true, true, !isCareersPortalOpen)}
+          </div>
+          <div className="mt-2">
+            {navItem('/project-enquiries', 'Trizen Enquiries', <MessageSquareText className="h-4 w-4" />)}
+          </div>
 
-          <div className="my-3 border-t border-gray-100" />
+          <div className="my-4 border-t border-gray-100" />
 
-          <p className="px-4 mb-2 text-[10px] font-semibold uppercase tracking-widest text-gray-400">
+          <p className="mb-2 px-3 text-[10px] font-semibold uppercase tracking-[0.16em] text-gray-400">
             Communication
           </p>
-          {navItem('/email-notifications', 'Email Notifications', <Mail className="h-4 w-4" />)}
           {navItem('/bulk-email-upload', 'Bulk Email Upload', <Upload className="h-4 w-4" />)}
         </nav>
 

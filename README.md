@@ -1,6 +1,6 @@
-# Trizen Careers Admin Panel
+# Trizen Main Admin Portal
 
-Admin panel for managing job applications and candidates for Trizen Ventures.
+The Trizen Main Admin Portal currently provides the Careers Management module for managing job applications and candidates. Other Trizen websites are not connected to this portal yet; each will need its admin API and access configuration before it can be managed here.
 
 ## Features
 

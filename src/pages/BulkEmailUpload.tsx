@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { API_CONFIG } from "@/config/api";
+import EmailAutomation from "./EmailAutomation";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Mail,
@@ -15,6 +16,7 @@ import {
   XCircle,
   RotateCcw,
   Check,
+  Loader2,
 } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
 import { Button } from "@/components/ui/button";
@@ -53,6 +55,30 @@ Extrahand Team`;
 export default function BulkEmailUpload() {
   const { token, isAuthenticated, isAdmin, logout } = useAuth();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeTab = searchParams.get('tab') === 'automation' ? 'automation' : 'send';
+  const workspaceTabs = (
+    <div role="tablist" aria-label="Bulk email options" className="flex gap-2 rounded-xl border bg-white p-2 shadow-sm">
+      <Button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === 'send'}
+        variant={activeTab === 'send' ? 'default' : 'outline'}
+        onClick={() => setSearchParams({})}
+      >
+        <Mail className="mr-2 h-4 w-4" /> Send now
+      </Button>
+      <Button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === 'automation'}
+        variant={activeTab === 'automation' ? 'default' : 'outline'}
+        onClick={() => setSearchParams({ tab: 'automation' })}
+      >
+        <Clock className="mr-2 h-4 w-4" /> Automate
+      </Button>
+    </div>
+  );
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [rows, setRows] = useState<UploadRow[]>([]);
@@ -289,7 +315,7 @@ Trizen Academy`;
     }
 
     const sendOne = async (row: UploadRow) => {
-      const endpoint = `${API_CONFIG.EMAIL_SERVICE.BASE_URL}/api/support/send-custom`;
+      const endpoint = `${API_CONFIG.BASE_URL}/api/v1/support/send-email`;
 
       const messageBody = useHtmlTemplate
         ? generateHtmlEmailTemplate()
@@ -308,7 +334,6 @@ Trizen Academy`;
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-API-Key": API_CONFIG.EMAIL_SERVICE.API_KEY,
         },
         body: JSON.stringify(body),
       });
@@ -381,8 +406,18 @@ Trizen Academy`;
 
   const currentStep = getStepStatus();
 
+  if (activeTab === 'automation') {
+    return (
+      <div className="mx-auto max-w-6xl space-y-6 pb-12">
+        {workspaceTabs}
+        <EmailAutomation embedded />
+      </div>
+    );
+  }
+
   return (
     <div className="max-w-6xl mx-auto space-y-8 pb-12">
+      {workspaceTabs}
       {/* Page Header */}
       <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
         <div className="h-1.5 w-full bg-gradient-to-r from-primary to-[#0077b6]" />
@@ -392,8 +427,8 @@ Trizen Academy`;
               <Mail className="h-8 w-8" />
             </div>
             <div>
-              <h1 className="text-2xl font-bold tracking-tight text-gray-900 sm:text-3xl">Bulk Email Campaign</h1>
-              <p className="text-sm text-gray-500 mt-1">Design and send custom email campaigns with attachments.</p>
+              <h1 className="text-2xl font-bold tracking-tight text-gray-900 sm:text-3xl">Bulk Email Upload</h1>
+              <p className="text-sm text-gray-500 mt-1">Send a campaign now or schedule a saved recipient list.</p>
             </div>
           </div>
           

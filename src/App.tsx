@@ -8,6 +8,7 @@ import ApplicationDetail from './pages/ApplicationDetail';
 import EmailNotifications from './pages/EmailNotifications';
 import BulkEmailUpload from './pages/BulkEmailUpload';
 import Jobs from './pages/Jobs';
+import ProjectEnquiries from './pages/ProjectEnquiries';
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { isAuthenticated, isAdmin, isLoading } = useAuth();
@@ -73,6 +74,14 @@ function AppRoutes() {
         }
       />
       <Route
+        path="/project-enquiries"
+        element={
+          <ProtectedRoute>
+            <ProjectEnquiries />
+          </ProtectedRoute>
+        }
+      />
+      <Route
         path="/email-notifications"
         element={
           <ProtectedRoute>
@@ -87,6 +96,10 @@ function AppRoutes() {
             <BulkEmailUpload />
           </ProtectedRoute>
         }
+      />
+      <Route
+        path="/email-automation"
+        element={<Navigate to="/bulk-email-upload?tab=automation" replace />}
       />
       <Route path="/" element={<Navigate to="/dashboard" replace />} />
       <Route path="*" element={<Navigate to="/dashboard" replace />} />

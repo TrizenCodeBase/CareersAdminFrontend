@@ -70,8 +70,8 @@ export default function Login() {
         <div className="mb-4 h-16 w-16 rounded-2xl bg-white ring-2 ring-white/30 flex items-center justify-center shadow-xl backdrop-blur-sm overflow-hidden p-2">
           <img src="https://community.trizenventures.com/assets/trizen-mark-DU5BltTz.png" alt="Trizen Logo" className="h-full w-full object-contain" />
         </div>
-        <h1 className="text-2xl font-bold text-white tracking-tight">Trizen Careers</h1>
-        <p className="mt-1 text-sm text-blue-200">Admin Panel</p>
+        <h1 className="text-2xl font-bold text-white tracking-tight">Trizen Main Admin</h1>
+        <p className="mt-1 text-sm text-blue-200">Careers Management</p>
       </div>
 
       {/* Login card */}
