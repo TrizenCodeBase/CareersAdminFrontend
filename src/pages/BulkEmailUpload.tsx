@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { API_CONFIG } from "@/config/api";
 import EmailAutomation from "./EmailAutomation";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -29,6 +29,13 @@ type UploadRow = {
   email: string;
 };
 
+type EmailAttachment = {
+  filename: string;
+  content: string;
+  contentType: string;
+  cid?: string;
+};
+
 type EmailHistory = {
   id: string;
   timestamp: string;
@@ -40,6 +47,23 @@ type EmailHistory = {
   errors: string[];
   isHtml: boolean;
 };
+
+type PersistedEmailHistory = Omit<EmailHistory, "id" | "timestamp"> & {
+  _id: string;
+  createdAt: string;
+};
+
+const toEmailHistory = (entry: PersistedEmailHistory): EmailHistory => ({
+  id: entry._id,
+  timestamp: entry.createdAt,
+  subject: entry.subject,
+  recipientCount: entry.recipientCount,
+  successCount: entry.successCount,
+  failedCount: entry.failedCount,
+  recipients: entry.recipients,
+  errors: entry.errors,
+  isHtml: entry.isHtml,
+});
 
 const DEFAULT_EMAIL_BODY = `Hello,
 
@@ -89,6 +113,7 @@ export default function BulkEmailUpload() {
     errors: string[];
   } | null>(null);
   const [emailHistory, setEmailHistory] = useState<EmailHistory[]>([]);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [recipientPagination, setRecipientPagination] = useState<Record<string, number>>({});
   const [errorPagination, setErrorPagination] = useState<Record<string, number>>({});
 
@@ -122,7 +147,6 @@ Trizen Academy`;
     const whatsappLink = `https://wa.me/918247422730`;
     return `
     <div style="text-align: center; padding: 0; font-family: Arial, sans-serif;">
-      <!-- Image will be inserted here by email service as header logo -->
       <div style="text-align: center; padding: 30px 20px; background-color: #ffffff;">
         <p style="font-size: 16px; color: #000000; margin: 0 0 20px 0; line-height: 1.6; font-weight: bold;">
           For paper drafting, project development, or complete project mentorship services, connect with us on WhatsApp. Get expert assistance at affordable pricing!
@@ -145,28 +169,57 @@ Trizen Academy`;
   // Attachment URLs (for large files hosted elsewhere)
   const [attachmentUrls, setAttachmentUrls] = useState<string>("");
 
-  // Load email history from localStorage on mount
+  // Load saved campaign history from the backend.
   useEffect(() => {
     if (!isAuthenticated || !isAdmin) {
       navigate('/login');
       return;
     }
-    const stored = localStorage.getItem("bulk-email-history");
-    if (stored) {
-      try {
-        setEmailHistory(JSON.parse(stored));
-      } catch (e) {
-        console.error("Failed to load email history:", e);
-      }
-    }
-  }, [isAuthenticated, isAdmin, navigate]);
 
-  // Save email history to localStorage
-  const saveEmailHistory = (history: EmailHistory) => {
-    const updated = [history, ...emailHistory]; // Keep all history entries
-    setEmailHistory(updated);
-    localStorage.setItem("bulk-email-history", JSON.stringify(updated));
-  };
+    let active = true;
+    const loadHistory = async () => {
+      setHistoryError(null);
+      try {
+        const response = await fetch(API_CONFIG.ENDPOINTS.EMAIL_CAMPAIGN_HISTORY, {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (response.status === 401) {
+          logout();
+          navigate('/login');
+          return;
+        }
+        const result = await response.json();
+        if (!response.ok || !result.success || !Array.isArray(result.data)) {
+          throw new Error(result.error || `Could not load campaign history (${response.status}).`);
+        }
+        if (active) {
+          const serverHistory = result.data.map(toEmailHistory);
+          let previousBrowserHistory: EmailHistory[] = [];
+          const storedHistory = localStorage.getItem("bulk-email-history");
+          if (storedHistory) {
+            try {
+              const parsedHistory: unknown = JSON.parse(storedHistory);
+              if (Array.isArray(parsedHistory)) {
+                previousBrowserHistory = parsedHistory;
+              }
+            } catch (error) {
+              console.error("Failed to load previous browser campaign history:", error);
+            }
+          }
+          setEmailHistory([...serverHistory, ...previousBrowserHistory]);
+        }
+      } catch (error) {
+        if (active) {
+          setHistoryError(error instanceof Error ? error.message : 'Could not load campaign history.');
+        }
+      }
+    };
+
+    loadHistory();
+    return () => {
+      active = false;
+    };
+  }, [isAuthenticated, isAdmin, navigate, token, logout]);
 
   // Pagination helpers
   const getRecipientPage = (entryId: string) => recipientPagination[entryId] || 1;
@@ -239,25 +292,73 @@ Trizen Academy`;
   };
 
   // Convert file to base64
-  const fileToBase64 = (file: File): Promise<string> => {
+  const fileToBase64 = (file: Blob): Promise<string> => {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.readAsDataURL(file);
-      reader.onload = () => resolve(reader.result as string);
+      reader.onload = () => {
+        if (typeof reader.result !== "string") {
+          reject(new Error("Could not read attachment content"));
+          return;
+        }
+        resolve(reader.result);
+      };
       reader.onerror = (error) => reject(error);
     });
+  };
+
+  const urlToAttachment = async (value: string, fallbackFilename?: string): Promise<EmailAttachment> => {
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      throw new Error(`Invalid attachment URL: ${value}`);
+    }
+
+    if (!["http:", "https:"].includes(url.protocol)) {
+      throw new Error("Attachment URLs must use HTTP or HTTPS.");
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(url.href);
+    } catch {
+      throw new Error("Could not load an attachment URL. Check that the link is public and allows cross-origin access (CORS).");
+    }
+    if (!response.ok) {
+      throw new Error(`Could not load attachment URL (HTTP ${response.status}).`);
+    }
+
+    const blob = await response.blob();
+    const rawFilename = url.pathname.split("/").pop() || "attachment";
+    let filename = rawFilename;
+    try {
+      filename = decodeURIComponent(rawFilename);
+    } catch {
+      // Keep the encoded filename if the URL contains malformed escaping.
+    }
+    filename = fallbackFilename || filename;
+    const contentType = response.headers.get("content-type")?.split(";")[0] || blob.type || "application/octet-stream";
+    const dataUrl = await fileToBase64(blob);
+
+    return {
+      filename,
+      content: dataUrl.slice(dataUrl.indexOf(",") + 1),
+      contentType,
+    };
   };
 
   const handleSendAll = async () => {
     if (!rows.length) return;
     setSendSummary(null);
+    setUploadError(null);
     setSending(true);
     const errors: string[] = [];
     let success = 0;
     let failed = 0;
 
     // Convert user-uploaded attachments to base64
-    let attachmentData: any[] = [];
+    let attachmentData: EmailAttachment[] = [];
     try {
       attachmentData = await Promise.all(
         attachments.map(async (file) => ({
@@ -267,19 +368,21 @@ Trizen Academy`;
         }))
       );
 
-      // Add header logo - either as URL or base64 file
-      if (useHeaderLogoUrl && headerLogoUrl.trim()) {
-        attachmentData.unshift({
-          filename: "header-logo.png",
-          url: headerLogoUrl.trim(),
-          contentType: "image/jpeg",
-        });
-      } else if (headerLogo) {
-        attachmentData.unshift({
-          filename: "header-logo.png",
-          content: (await fileToBase64(headerLogo)).split(",")[1],
-          contentType: headerLogo.type || "image/png",
-        });
+      // Add header logo - either as a URL or uploaded file
+      if (useHtmlTemplate) {
+        if (useHeaderLogoUrl && headerLogoUrl.trim()) {
+          attachmentData.unshift({
+            ...(await urlToAttachment(headerLogoUrl.trim(), "header-logo.png")),
+            cid: "company-logo",
+          });
+        } else if (headerLogo) {
+          attachmentData.unshift({
+            filename: "header-logo.png",
+            content: (await fileToBase64(headerLogo)).split(",")[1],
+            contentType: headerLogo.type || "image/png",
+            cid: "company-logo",
+          });
+        }
       }
 
       // Add URL-based attachments
@@ -287,29 +390,12 @@ Trizen Academy`;
         const urls = attachmentUrls
           .split("\n")
           .map((url) => url.trim())
-          .filter((url) => url.length > 0 && url.startsWith("http"));
+          .filter((url) => url.length > 0);
 
-        urls.forEach((url) => {
-          const filename = url.split("/").pop() || "attachment";
-          const ext = filename.split(".").pop()?.toLowerCase() || "";
-          let contentType = "application/octet-stream";
-
-          if (["jpg", "jpeg"].includes(ext)) contentType = "image/jpeg";
-          else if (ext === "png") contentType = "image/png";
-          else if (ext === "gif") contentType = "image/gif";
-          else if (ext === "pdf") contentType = "application/pdf";
-          else if (["doc", "docx"].includes(ext))
-            contentType = "application/msword";
-
-          attachmentData.push({
-            filename,
-            url,
-            contentType,
-          });
-        });
+        attachmentData.push(...await Promise.all(urls.map((url) => urlToAttachment(url))));
       }
     } catch (err) {
-      setUploadError("Failed to process attachments");
+      setUploadError(err instanceof Error ? err.message : "Failed to process attachments");
       setSending(false);
       return;
     }
@@ -369,9 +455,7 @@ Trizen Academy`;
     await Promise.all(tasks);
     setSendSummary({ success, failed, errors });
 
-    const historyEntry: EmailHistory = {
-      id: Date.now().toString(),
-      timestamp: new Date().toISOString(),
+    const historyEntry = {
       subject: emailSubject,
       recipientCount: rows.length,
       successCount: success,
@@ -380,7 +464,33 @@ Trizen Academy`;
       errors: errors,
       isHtml: useHtmlTemplate,
     };
-    saveEmailHistory(historyEntry);
+    try {
+      const response = await fetch(API_CONFIG.ENDPOINTS.EMAIL_CAMPAIGN_HISTORY, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(historyEntry),
+      });
+      if (response.status === 401) {
+        logout();
+        navigate("/login");
+        throw new Error("Your session expired. Please sign in again.");
+      }
+      const result = await response.json();
+      if (!response.ok || !result.success) {
+        throw new Error(result.error || `Could not save campaign history (${response.status}).`);
+      }
+      setEmailHistory((current) => [toEmailHistory(result.data), ...current].slice(0, 50));
+      setHistoryError(null);
+    } catch (error) {
+      setHistoryError(
+        `Campaign sending finished, but its history could not be saved: ${
+          error instanceof Error ? error.message : "Unknown error"
+        }`
+      );
+    }
 
     setSending(false);
   };
@@ -422,14 +532,23 @@ Trizen Academy`;
       <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
         <div className="h-1.5 w-full bg-gradient-to-r from-primary to-[#0077b6]" />
         <div className="px-6 py-6 sm:py-8">
-          <div className="flex items-center gap-4 mb-8">
-            <div className="p-3 bg-accent text-primary rounded-xl shrink-0">
-              <Mail className="h-8 w-8" />
+          <div className="mb-8 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-4">
+              <div className="p-3 bg-accent text-primary rounded-xl shrink-0">
+                <Mail className="h-8 w-8" />
+              </div>
+              <div>
+                <h1 className="text-2xl font-bold tracking-tight text-gray-900 sm:text-3xl">Bulk Email Upload</h1>
+                <p className="text-sm text-gray-500 mt-1">Send a campaign now or schedule a saved recipient list.</p>
+              </div>
             </div>
-            <div>
-              <h1 className="text-2xl font-bold tracking-tight text-gray-900 sm:text-3xl">Bulk Email Upload</h1>
-              <p className="text-sm text-gray-500 mt-1">Send a campaign now or schedule a saved recipient list.</p>
-            </div>
+            <Link
+              to="/manual-campaign-history"
+              className="inline-flex items-center gap-2 self-start rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm font-semibold text-primary shadow-sm transition-colors hover:bg-slate-50 sm:self-center"
+            >
+              <History className="h-4 w-4" />
+              Campaign History
+            </Link>
           </div>
           
           {/* Progress Indicator */}
@@ -507,7 +626,7 @@ Trizen Academy`;
 
               <div>
                 <label className="block text-sm font-semibold text-gray-800 mb-2">
-                  Header Logo (optional)
+                  Header Logo (shown in HTML emails only)
                 </label>
                 <div className="flex items-center mb-3">
                   <button
@@ -628,7 +747,7 @@ Trizen Academy`;
                   
                   <div className="pt-2">
                     <label className="block text-xs font-medium text-gray-500 mb-2">
-                      Or paste URLs to externally hosted files (one per line)
+                      Or paste public HTTP(S) file URLs (one per line; the host must allow browser access)
                     </label>
                     <Textarea
                       value={attachmentUrls}
@@ -776,7 +895,7 @@ Trizen Academy`;
                 </div>
                 <div className="flex gap-3">
                   <div className="w-5 h-5 rounded-full bg-primary/20 text-primary flex items-center justify-center font-bold shrink-0 mt-0.5 text-xs">2</div>
-                  <p>Upload any attachments or paste URLs for larger files.</p>
+                  <p>Upload attachments or paste public file URLs. URL hosts must allow browser access (CORS).</p>
                 </div>
                 <div className="flex gap-3">
                   <div className="w-5 h-5 rounded-full bg-primary/20 text-primary flex items-center justify-center font-bold shrink-0 mt-0.5 text-xs">3</div>
@@ -792,12 +911,23 @@ Trizen Academy`;
 
           {/* Email History */}
           <Card className="border-0 shadow-sm ring-1 ring-gray-100 overflow-hidden">
-            <CardHeader className="bg-slate-50 border-b border-gray-100 px-5 py-4">
+            <CardHeader className="bg-slate-50 border-b border-gray-100 px-5 py-4 flex flex-row items-center justify-between">
               <CardTitle className="flex items-center gap-2 text-base">
                 <History className="h-4 w-4 text-gray-500" /> Recent Campaigns
               </CardTitle>
+              <Link
+                to="/manual-campaign-history"
+                className="text-xs font-semibold text-primary hover:underline"
+              >
+                View all
+              </Link>
             </CardHeader>
             <CardContent className="p-0">
+              {historyError && (
+                <div className="m-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+                  {historyError}
+                </div>
+              )}
               {emailHistory.length === 0 ? (
                 <div className="text-center py-10 px-4">
                   <p className="text-sm text-gray-500 font-medium">No history yet.</p>

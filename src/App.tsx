@@ -7,6 +7,7 @@ import Applications from './pages/Applications';
 import ApplicationDetail from './pages/ApplicationDetail';
 import EmailNotifications from './pages/EmailNotifications';
 import BulkEmailUpload from './pages/BulkEmailUpload';
+import ManualEmailCampaignHistory from './pages/ManualEmailCampaignHistory';
 import Jobs from './pages/Jobs';
 import ProjectEnquiries from './pages/ProjectEnquiries';
 
@@ -94,6 +95,14 @@ function AppRoutes() {
         element={
           <ProtectedRoute>
             <BulkEmailUpload />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/manual-campaign-history"
+        element={
+          <ProtectedRoute>
+            <ManualEmailCampaignHistory />
           </ProtectedRoute>
         }
       />

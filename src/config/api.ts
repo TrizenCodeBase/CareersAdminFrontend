@@ -28,6 +28,7 @@ export const API_CONFIG = {
       `${API_BASE_URL}/api/v1/applications/${id}${jobId ? `?jobId=${encodeURIComponent(jobId)}` : ''}`,
     JOBS: `${API_BASE_URL}/api/v1/jobs`,
     PROJECT_ENQUIRIES: `${API_BASE_URL}/api/v1/project-enquiries`,
+    EMAIL_CAMPAIGN_HISTORY: `${API_BASE_URL}/api/v1/email-campaign-history`,
     jobById: (id: string) => `${API_BASE_URL}/api/v1/jobs/${id}`,
     jobStatus: (id: string) => `${API_BASE_URL}/api/v1/jobs/${id}/status`,
     EMAIL_AUTOMATION: `${API_BASE_URL}/api/v1/email-automation`,
