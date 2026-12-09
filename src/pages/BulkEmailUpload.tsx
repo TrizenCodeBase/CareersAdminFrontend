@@ -440,19 +440,26 @@ Trizen Academy`;
       }
     };
 
-    const tasks = rows.map((row) =>
-      sendOne(row).then(
-        () => {
-          success += 1;
-        },
-        (err) => {
-          failed += 1;
-          errors.push(`${row.email}: ${err?.message || err}`);
-        }
-      )
-    );
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index];
+      try {
+        await sendOne(row);
+        success += 1;
+      } catch (err) {
+        failed += 1;
+        const errorMessage = err instanceof Error ? err.message : String(err);
+        errors.push(`${row.email}: ${errorMessage}`);
 
-    await Promise.all(tasks);
+        if (errorMessage === "Session expired") {
+          for (const remaining of rows.slice(index + 1)) {
+            failed += 1;
+            errors.push(`${remaining.email}: Not attempted because the session expired`);
+          }
+          break;
+        }
+      }
+    }
+
     setSendSummary({ success, failed, errors });
 
     const historyEntry = {
