@@ -4,13 +4,12 @@ const DEFAULT_PROD_EMAIL_SERVICE_URL = 'https://trizen-support-email-service.llp
 // API URL from env. In production, prefer VITE_API_BASE_URL at build time (CapRover build arg).
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL ||
-  (import.meta.env.DEV ? 'http://localhost:5000' : DEFAULT_PROD_API_BASE_URL);
+  (import.meta.env.DEV ? 'http://localhost:5001' : DEFAULT_PROD_API_BASE_URL);
 
 // Email Service Configuration
 const EMAIL_SERVICE_BASE_URL =
   import.meta.env.VITE_EMAIL_SERVICE_URL ||
   (import.meta.env.DEV ? 'http://localhost:3002' : DEFAULT_PROD_EMAIL_SERVICE_URL);
-const EMAIL_SERVICE_API_KEY = import.meta.env.VITE_EMAIL_SERVICE_API_KEY || 'trizen-support-email-2024-secure-key-xyz789';
 
 export const API_CONFIG = {
   BASE_URL: API_BASE_URL,
@@ -29,6 +28,7 @@ export const API_CONFIG = {
     JOBS: `${API_BASE_URL}/api/v1/jobs`,
     PROJECT_ENQUIRIES: `${API_BASE_URL}/api/v1/project-enquiries`,
     EMAIL_CAMPAIGN_HISTORY: `${API_BASE_URL}/api/v1/email-campaign-history`,
+    EMAIL_CAMPAIGN_TEMPLATES: `${API_BASE_URL}/api/v1/email-campaign-templates`,
     jobById: (id: string) => `${API_BASE_URL}/api/v1/jobs/${id}`,
     jobStatus: (id: string) => `${API_BASE_URL}/api/v1/jobs/${id}/status`,
     EMAIL_AUTOMATION: `${API_BASE_URL}/api/v1/email-automation`,
@@ -40,7 +40,6 @@ export const API_CONFIG = {
   // Email Service Configuration
   EMAIL_SERVICE: {
     BASE_URL: EMAIL_SERVICE_BASE_URL,
-    API_KEY: EMAIL_SERVICE_API_KEY,
     ENDPOINTS: {
       SEND_ACCEPTANCE: `${EMAIL_SERVICE_BASE_URL}/api/support/send-application-acceptance`,
       SEND_REJECTION: `${EMAIL_SERVICE_BASE_URL}/api/support/send-application-rejection`,

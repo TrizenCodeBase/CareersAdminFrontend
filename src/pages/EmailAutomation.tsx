@@ -50,7 +50,7 @@ type EmailSchedule = {
 
 type RecipientResult = {
   email: string;
-  status: 'sent' | 'failed' | 'skipped';
+  status: 'sent' | 'failed' | 'skipped' | 'pending' | 'retrying';
   error?: string;
 };
 
@@ -59,10 +59,11 @@ type EmailRun = {
   scheduleName: string;
   csvFilename: string;
   scheduledFor: string;
-  status: 'running' | 'completed' | 'failed';
+  status: 'running' | 'completed' | 'failed' | 'paused';
   totalRecipients: number;
   successCount: number;
   failedCount: number;
+  pendingCount?: number;
   skippedCount: number;
   failureReason?: string;
   reportSent: boolean;
@@ -1157,16 +1158,21 @@ export default function EmailAutomation({ embedded = false }: { embedded?: boole
                   <div className="flex flex-wrap gap-3 text-sm">
                     <span className="text-green-700"><CheckCircle className="mr-1 inline h-4 w-4" />{run.successCount} sent</span>
                     <span className="text-red-700"><XCircle className="mr-1 inline h-4 w-4" />{run.failedCount} failed</span>
+                    <span className="text-amber-700"><Clock className="mr-1 inline h-4 w-4" />{run.pendingCount || 0} pending</span>
                     <span className="text-gray-500">{run.skippedCount} skipped</span>
                   </div>
                 </div>
               </summary>
               <div className="mt-3 space-y-2 border-t pt-3 text-sm">
                 <p>Status: {run.status} · Report emailed: {run.reportSent ? 'Yes' : 'No'}</p>
-                {run.failureReason && <p className="text-red-700">Run error: {run.failureReason}</p>}
+                {run.failureReason && (
+                  <p className={run.status === 'paused' ? 'text-amber-800' : 'text-red-700'}>
+                    {run.status === 'paused' ? 'Run paused: ' : 'Run error: '}{run.failureReason}
+                  </p>
+                )}
                 {run.reportError && <p className="text-red-700">Report error: {run.reportError}</p>}
                 {run.recipients.filter(result => result.status !== 'sent').length > 0 && (
-                  <div className="max-h-56 overflow-y-auto rounded bg-red-50 p-3 text-red-800">
+                  <div className="max-h-56 overflow-y-auto rounded bg-amber-50 p-3 text-amber-900">
                     {run.recipients.filter(result => result.status !== 'sent').map((result, index) => (
                       <p key={`${result.email}-${index}`}>{result.email}: {result.error || result.status}</p>
                     ))}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { CheckCircle2, History, Mail, RefreshCw, Search, Upload, Users, XCircle } from "lucide-react";
+import { CheckCircle2, Clock, Download, History, Loader2, Mail, RefreshCw, RotateCcw, Search, Upload, Users, XCircle } from "lucide-react";
 import { API_CONFIG } from "@/config/api";
 import { useAuth } from "@/contexts/AuthContext";
 import { Button } from "@/components/ui/button";
@@ -14,9 +14,35 @@ type ManualEmailCampaign = {
   recipientCount: number;
   successCount: number;
   failedCount: number;
+  pendingCount?: number;
   recipients: string[];
+  recipientStatuses?: Array<{ email: string; status: "sent" | "failed" | "pending" | "sending" | "retrying"; error?: string }>;
   errors: string[];
   isHtml: boolean;
+  resumable: boolean;
+  campaignStatus?: "completed" | "queued" | "running" | "paused" | "rate_limited";
+  nextAttemptAt?: string | null;
+};
+
+const escapeCsvValue = (value: string) => `"${value.replace(/"/g, '""')}"`;
+
+const downloadFailedRecipientsCsv = (
+  campaign: ManualEmailCampaign,
+  failedRecipients: Array<{ email: string; error: string }>
+) => {
+  const rows = [
+    ["email", "error"],
+    ...failedRecipients.map(({ email, error }) => [email, error]),
+  ];
+  const csv = rows.map(row => row.map(escapeCsvValue).join(",")).join("\r\n");
+  const url = URL.createObjectURL(new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `failed-recipients-${campaign._id}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
 };
 
 export default function ManualEmailCampaignHistory() {
@@ -26,7 +52,10 @@ export default function ManualEmailCampaignHistory() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [searchTerm, setSearchTerm] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"all" | "failed" | "successful">("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | "failed" | "pending" | "successful">("all");
+  const [resumingCampaignId, setResumingCampaignId] = useState<string | null>(null);
+  const [resumeError, setResumeError] = useState("");
+  const [resumeErrorCampaignId, setResumeErrorCampaignId] = useState<string | null>(null);
 
   const loadCampaigns = useCallback(async () => {
     setLoading(true);
@@ -57,11 +86,40 @@ export default function ManualEmailCampaignHistory() {
     loadCampaigns();
   }, [loadCampaigns]);
 
+  const handleResumeCampaign = async (campaign: ManualEmailCampaign) => {
+    setResumingCampaignId(campaign._id);
+    setResumeError("");
+    setResumeErrorCampaignId(campaign._id);
+    try {
+      const response = await fetch(
+        `${API_CONFIG.ENDPOINTS.EMAIL_CAMPAIGN_HISTORY}/${encodeURIComponent(campaign._id)}/resume`,
+        { headers: token ? { Authorization: `Bearer ${token}` } : {} }
+      );
+      if (response.status === 401) {
+        logout();
+        navigate("/login");
+        return;
+      }
+
+      const result = await response.json();
+      if (!response.ok || !result.success || !result.data) {
+        throw new Error(result.error || `Could not resume campaign (${response.status}).`);
+      }
+
+      navigate("/bulk-email-upload", { state: { resumeCampaign: result.data } });
+    } catch (requestError) {
+      setResumeError(requestError instanceof Error ? requestError.message : "Could not load campaign for resume.");
+    } finally {
+      setResumingCampaignId(null);
+    }
+  };
+
   const totals = campaigns.reduce((summary, campaign) => ({
     recipients: summary.recipients + campaign.recipientCount,
     delivered: summary.delivered + campaign.successCount,
     failed: summary.failed + campaign.failedCount,
-  }), { recipients: 0, delivered: 0, failed: 0 });
+    pending: summary.pending + (campaign.pendingCount || 0),
+  }), { recipients: 0, delivered: 0, failed: 0, pending: 0 });
 
   const normalizedSearch = searchTerm.trim().toLowerCase();
   const filteredCampaigns = campaigns.filter((campaign) => {
@@ -69,7 +127,9 @@ export default function ManualEmailCampaignHistory() {
       || campaign.subject.toLowerCase().includes(normalizedSearch)
       || campaign.recipients.some((recipient) => recipient.toLowerCase().includes(normalizedSearch));
     const matchesStatus = statusFilter === "all"
-      || (statusFilter === "failed" ? campaign.failedCount > 0 : campaign.failedCount === 0);
+      || (statusFilter === "failed" && campaign.failedCount > 0)
+      || (statusFilter === "pending" && (campaign.pendingCount || 0) > 0)
+      || (statusFilter === "successful" && campaign.failedCount === 0 && (campaign.pendingCount || 0) === 0);
     return matchesSearch && matchesStatus;
   });
 
@@ -78,6 +138,7 @@ export default function ManualEmailCampaignHistory() {
     { label: "Recipients", value: totals.recipients, icon: Users, color: "text-indigo-700 bg-indigo-50" },
     { label: "Delivered", value: totals.delivered, icon: CheckCircle2, color: "text-green-700 bg-green-50" },
     { label: "Failed", value: totals.failed, icon: XCircle, color: "text-red-700 bg-red-50" },
+    { label: "Pending", value: totals.pending, icon: Clock, color: "text-amber-700 bg-amber-50" },
   ];
 
   return (
@@ -105,7 +166,7 @@ export default function ManualEmailCampaignHistory() {
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
         {statCards.map(({ label, value, icon: Icon, color }) => (
           <Card key={label} className="border-0 shadow-sm ring-1 ring-gray-100">
             <CardContent className="flex items-center gap-3 p-4 sm:p-5">
@@ -143,6 +204,7 @@ export default function ManualEmailCampaignHistory() {
             >
               <option value="all">All campaigns</option>
               <option value="failed">With failures</option>
+              <option value="pending">With pending recipients</option>
               <option value="successful">No failures</option>
             </select>
           </div>
@@ -182,6 +244,36 @@ export default function ManualEmailCampaignHistory() {
                 const failedRecipients = new Set(
                   parsedErrors.map((campaignError) => campaignError.recipient.toLowerCase()).filter(Boolean)
                 );
+                const recipientStatuses = new Map(
+                  (campaign.recipientStatuses || []).map(result => [result.email.toLowerCase(), result])
+                );
+                const failedRecipientRows = campaign.recipients
+                  .filter(recipient => (
+                    recipientStatuses.get(recipient.toLowerCase())?.status === "failed"
+                    || failedRecipients.has(recipient.toLowerCase())
+                  ))
+                  .map(email => ({
+                    email,
+                    error: recipientStatuses.get(email.toLowerCase())?.error
+                      || parsedErrors.find(
+                        campaignError => campaignError.recipient.toLowerCase() === email.toLowerCase()
+                      )?.message
+                      || "",
+                  }));
+                const hasPending = (campaign.pendingCount || 0) > 0;
+                const resumableRecipientCount = campaign.failedCount + (campaign.pendingCount || 0);
+                const isActive = ["queued", "running", "rate_limited"].includes(campaign.campaignStatus || "");
+                const campaignLabel = campaign.campaignStatus === "rate_limited"
+                  ? "Rate limited"
+                  : isActive
+                    ? "Sending"
+                    : campaign.campaignStatus === "paused"
+                      ? "Paused"
+                      : hasPending
+                        ? "Pending"
+                        : hasFailures
+                          ? "Issues"
+                          : "Sent";
                 return (
                   <article key={campaign._id} className="p-4 sm:p-5">
                     <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
@@ -191,17 +283,68 @@ export default function ManualEmailCampaignHistory() {
                             {campaign.subject || "(No subject)"}
                           </h2>
                           <span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${
-                            hasFailures ? "bg-red-50 text-red-700" : "bg-green-50 text-green-700"
+                            campaign.campaignStatus === "rate_limited" || campaign.campaignStatus === "paused" || hasPending
+                              ? "bg-amber-50 text-amber-700"
+                              : isActive
+                                ? "bg-blue-50 text-blue-700"
+                              : hasFailures
+                                ? "bg-red-50 text-red-700"
+                                : "bg-green-50 text-green-700"
                           }`}>
-                            {hasFailures ? "Issues" : "Sent"}
+                            {campaignLabel}
                           </span>
+                          {isActive && (
+                            <Button asChild type="button" size="sm" variant="outline">
+                              <Link to="/bulk-email-upload">View progress</Link>
+                            </Button>
+                          )}
+                          {resumableRecipientCount > 0 && !isActive && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => handleResumeCampaign(campaign)}
+                              disabled={resumingCampaignId !== null}
+                            >
+                              {resumingCampaignId === campaign._id
+                                ? <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                                : <RotateCcw className="mr-2 h-4 w-4" />}
+                              {campaign.resumable
+                                ? `Resume ${resumableRecipientCount} failed/pending`
+                                : `Retry ${resumableRecipientCount} failed/pending`}
+                            </Button>
+                          )}
+                          {failedRecipientRows.length > 0 && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => downloadFailedRecipientsCsv(campaign, failedRecipientRows)}
+                            >
+                              <Download className="mr-2 h-4 w-4" />
+                              Download {failedRecipientRows.length} failed as CSV
+                            </Button>
+                          )}
                         </div>
+                        {!campaign.resumable && resumableRecipientCount > 0 && (
+                          <p className="mt-2 text-xs text-amber-700">
+                            Original email content was not saved. Retry opens Send now with only this campaign’s failed and pending recipients; enter the message again before sending.
+                          </p>
+                        )}
+                        {campaign.campaignStatus === "rate_limited" && campaign.nextAttemptAt && (
+                          <p className="mt-2 text-xs text-amber-700">
+                            The backend will retry after {new Date(campaign.nextAttemptAt).toLocaleString()}.
+                          </p>
+                        )}
+                        {resumeError && resumeErrorCampaignId === campaign._id && (
+                          <p role="alert" className="mt-2 text-xs text-red-700">{resumeError}</p>
+                        )}
                         <p className="mt-1 text-xs text-gray-500">
                           {new Date(campaign.createdAt).toLocaleString()} · {campaign.isHtml ? "HTML" : "Plain text"}
                         </p>
                       </div>
 
-                      <div className="grid grid-cols-3 gap-3 text-sm lg:w-80">
+                      <div className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4 lg:w-[30rem]">
                         <div>
                           <p className="text-xs text-gray-500">Recipients</p>
                           <p className="font-semibold text-gray-900">{campaign.recipientCount.toLocaleString()}</p>
@@ -214,6 +357,12 @@ export default function ManualEmailCampaignHistory() {
                           <p className="text-xs text-gray-500">Failed</p>
                           <p className={`font-semibold ${hasFailures ? "text-red-700" : "text-gray-700"}`}>
                             {campaign.failedCount.toLocaleString()}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-xs text-gray-500">Pending</p>
+                          <p className={`font-semibold ${hasPending ? "text-amber-700" : "text-gray-700"}`}>
+                            {(campaign.pendingCount || 0).toLocaleString()}
                           </p>
                         </div>
                       </div>
@@ -262,15 +411,21 @@ export default function ManualEmailCampaignHistory() {
                               </thead>
                               <tbody className="divide-y divide-gray-100">
                                 {campaign.recipients.map((recipient, index) => {
-                                  const failed = failedRecipients.has(recipient.toLowerCase());
+                                  const recipientStatus = recipientStatuses.get(recipient.toLowerCase())?.status
+                                    || (failedRecipients.has(recipient.toLowerCase()) ? "failed" : "sent");
+                                  const statusStyle = recipientStatus === "pending"
+                                    ? "bg-amber-50 text-amber-700"
+                                    : recipientStatus === "failed"
+                                      ? "bg-red-50 text-red-700"
+                                      : "bg-green-50 text-green-700";
                                   return (
                                     <tr key={`${campaign._id}-recipient-${index}`} className="hover:bg-slate-50">
                                       <td className="break-all px-4 py-2.5 text-gray-700">{recipient}</td>
                                       <td className="px-4 py-2.5 text-right">
                                         <span className={`inline-flex rounded-full px-2 py-1 text-xs font-semibold ${
-                                          failed ? "bg-red-50 text-red-700" : "bg-green-50 text-green-700"
+                                          statusStyle
                                         }`}>
-                                          {failed ? "Failed" : "Sent"}
+                                          {recipientStatus === "pending" ? "Pending" : recipientStatus === "failed" ? "Failed" : "Sent"}
                                         </span>
                                       </td>
                                     </tr>

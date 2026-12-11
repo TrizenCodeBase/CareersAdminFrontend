@@ -1,5 +1,5 @@
-import { useState, useEffect } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { useState, useEffect, useRef } from "react";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { API_CONFIG } from "@/config/api";
 import EmailAutomation from "./EmailAutomation";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -15,6 +15,11 @@ import {
   CheckCircle,
   XCircle,
   RotateCcw,
+  Save,
+  Eye,
+  Pencil,
+  Trash2,
+  Pause,
   Check,
   Loader2,
 } from "lucide-react";
@@ -29,11 +34,27 @@ type UploadRow = {
   email: string;
 };
 
+type RecipientStatus = "pending" | "sending" | "retrying" | "sent" | "failed";
+
+type RecipientProgress = {
+  email: string;
+  status: RecipientStatus;
+  error?: string;
+};
+
 type EmailAttachment = {
   filename: string;
   content: string;
   contentType: string;
   cid?: string;
+};
+
+type EmailCampaignTemplate = {
+  _id: string;
+  subject: string;
+  message: string;
+  isHtml: boolean;
+  attachments: EmailAttachment[];
 };
 
 type EmailHistory = {
@@ -43,14 +64,18 @@ type EmailHistory = {
   recipientCount: number;
   successCount: number;
   failedCount: number;
+  pendingCount: number;
   recipients: string[];
+  recipientStatuses: RecipientProgress[];
   errors: string[];
   isHtml: boolean;
 };
 
-type PersistedEmailHistory = Omit<EmailHistory, "id" | "timestamp"> & {
+type PersistedEmailHistory = Omit<EmailHistory, "id" | "timestamp" | "pendingCount" | "recipientStatuses"> & {
   _id: string;
   createdAt: string;
+  pendingCount?: number;
+  recipientStatuses?: RecipientProgress[];
 };
 
 const toEmailHistory = (entry: PersistedEmailHistory): EmailHistory => ({
@@ -60,10 +85,41 @@ const toEmailHistory = (entry: PersistedEmailHistory): EmailHistory => ({
   recipientCount: entry.recipientCount,
   successCount: entry.successCount,
   failedCount: entry.failedCount,
+  pendingCount: entry.pendingCount || 0,
   recipients: entry.recipients,
+  recipientStatuses: entry.recipientStatuses || [],
   errors: entry.errors,
   isHtml: entry.isHtml,
 });
+
+type ActiveCampaign = {
+  id: string;
+  historyId?: string;
+  subject: string;
+  message: string;
+  isHtml: boolean;
+  recipients: UploadRow[];
+  attachments: EmailAttachment[];
+  progress: RecipientProgress[];
+  campaignStatus?: "completed" | "queued" | "running" | "paused" | "rate_limited";
+  campaignError?: string;
+  nextAttemptAt?: string | null;
+};
+
+type ResumeCampaign = ActiveCampaign & {
+  requiresComposition?: boolean;
+};
+
+const normalizeCampaignProgressForHistory = (progress: RecipientProgress[]): RecipientProgress[] =>
+  progress.map((recipient) => (
+    recipient.status === "sending" || recipient.status === "retrying"
+      ? {
+          email: recipient.email,
+          status: "pending",
+          error: recipient.error || "Delivery was not confirmed before the campaign paused.",
+        }
+      : recipient
+  ));
 
 const DEFAULT_EMAIL_BODY = `Hello,
 
@@ -78,6 +134,7 @@ Extrahand Team`;
 
 export default function BulkEmailUpload() {
   const { token, isAuthenticated, isAdmin, logout } = useAuth();
+  const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const activeTab = searchParams.get('tab') === 'automation' ? 'automation' : 'send';
@@ -107,13 +164,28 @@ export default function BulkEmailUpload() {
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [rows, setRows] = useState<UploadRow[]>([]);
   const [sending, setSending] = useState(false);
+  const [pauseRequested, setPauseRequested] = useState(false);
+  const [pauseNotice, setPauseNotice] = useState("");
   const [sendSummary, setSendSummary] = useState<{
     success: number;
     failed: number;
+    pending: number;
     errors: string[];
   } | null>(null);
+  const [activeCampaign, setActiveCampaign] = useState<ActiveCampaign | null>(null);
+  const [requiresCampaignComposition, setRequiresCampaignComposition] = useState(false);
+  const [backendCampaignActive, setBackendCampaignActive] = useState(false);
+  const sendingLock = useRef(false);
+  const campaignRef = useRef<ActiveCampaign | null>(null);
   const [emailHistory, setEmailHistory] = useState<EmailHistory[]>([]);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  const [campaignTemplates, setCampaignTemplates] = useState<EmailCampaignTemplate[]>([]);
+  const [selectedTemplateId, setSelectedTemplateId] = useState("");
+  const [templateAttachments, setTemplateAttachments] = useState<EmailAttachment[]>([]);
+  const [templateBusy, setTemplateBusy] = useState(false);
+  const [templateMessage, setTemplateMessage] = useState("");
+  const [previewTemplate, setPreviewTemplate] = useState<EmailCampaignTemplate | null>(null);
+  const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null);
   const [recipientPagination, setRecipientPagination] = useState<Record<string, number>>({});
   const [errorPagination, setErrorPagination] = useState<Record<string, number>>({});
 
@@ -168,6 +240,29 @@ Trizen Academy`;
 
   // Attachment URLs (for large files hosted elsewhere)
   const [attachmentUrls, setAttachmentUrls] = useState<string>("");
+  const handledResumeCampaignId = useRef<string | null>(null);
+
+  useEffect(() => {
+    const resumeCampaign = (location.state as { resumeCampaign?: ResumeCampaign } | null)?.resumeCampaign;
+    if (!resumeCampaign || handledResumeCampaignId.current === resumeCampaign.id) return;
+
+    handledResumeCampaignId.current = resumeCampaign.id;
+    campaignRef.current = resumeCampaign;
+    setActiveCampaign(resumeCampaign);
+    setRows(resumeCampaign.recipients.filter((recipient, index) => (
+      resumeCampaign.progress[index]?.status === "failed"
+      || resumeCampaign.progress[index]?.status === "pending"
+    )));
+    setEmailSubject(resumeCampaign.subject);
+    setEmailBody(resumeCampaign.message);
+    setUseHtmlTemplate(resumeCampaign.isHtml);
+    setTemplateAttachments(resumeCampaign.attachments || []);
+    setAttachments([]);
+    setSendSummary(null);
+    setUploadError(null);
+    setRequiresCampaignComposition(Boolean(resumeCampaign.requiresComposition));
+    navigate(`${location.pathname}${location.search}`, { replace: true, state: null });
+  }, [location.pathname, location.search, location.state, navigate]);
 
   // Load saved campaign history from the backend.
   useEffect(() => {
@@ -207,6 +302,47 @@ Trizen Academy`;
             }
           }
           setEmailHistory([...serverHistory, ...previousBrowserHistory]);
+
+          try {
+            const activeResponse = await fetch(
+              `${API_CONFIG.ENDPOINTS.EMAIL_CAMPAIGN_HISTORY}/active`,
+              { headers: token ? { Authorization: `Bearer ${token}` } : {} }
+            );
+            if (activeResponse.status === 401) {
+              logout();
+              navigate('/login');
+              return;
+            }
+            const activeResult = await activeResponse.json();
+            if (!activeResponse.ok || !activeResult.success) {
+              throw new Error(activeResult.error || `Could not load active campaign (${activeResponse.status}).`);
+            }
+            if (active && activeResult.data) {
+              const campaign = activeResult.data as ActiveCampaign;
+              campaignRef.current = campaign;
+              setActiveCampaign(campaign);
+              setRows(campaign.recipients.filter((_, index) => (
+                campaign.progress[index]?.status === "pending"
+                || campaign.progress[index]?.status === "failed"
+              )));
+              setEmailSubject(campaign.subject);
+              setEmailBody(campaign.message);
+              setUseHtmlTemplate(campaign.isHtml);
+              setTemplateAttachments(campaign.attachments || []);
+              const isRunning = ["queued", "running", "rate_limited"].includes(campaign.campaignStatus || "");
+              setSending(isRunning);
+              setBackendCampaignActive(isRunning);
+              setPauseNotice(campaign.campaignStatus === "rate_limited"
+                ? `Provider rate limit reached. The backend will resume at ${campaign.nextAttemptAt ? new Date(campaign.nextAttemptAt).toLocaleString() : "the next available retry time"}.`
+                : campaign.campaignStatus === "paused"
+                  ? "Campaign is paused on the server. Resume it when ready."
+                  : "");
+            }
+          } catch (activeError) {
+            if (active) {
+              setHistoryError(activeError instanceof Error ? activeError.message : "Could not load active campaign.");
+            }
+          }
         }
       } catch (error) {
         if (active) {
@@ -220,6 +356,144 @@ Trizen Academy`;
       active = false;
     };
   }, [isAuthenticated, isAdmin, navigate, token, logout]);
+
+  useEffect(() => {
+    const historyId = activeCampaign?.historyId;
+    if (!backendCampaignActive || !historyId) return;
+
+    let active = true;
+    let checking = false;
+    const pollCampaignStatus = async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        const response = await fetch(
+          `${API_CONFIG.ENDPOINTS.EMAIL_CAMPAIGN_HISTORY}/${encodeURIComponent(historyId)}/status`,
+          { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+        );
+        if (response.status === 401) {
+          logout();
+          navigate("/login");
+          setBackendCampaignActive(false);
+          setSending(false);
+          return;
+        }
+        const result = await response.json();
+        if (!response.ok || !result.success || !result.data) {
+          throw new Error(result.error || `Could not load campaign progress (${response.status}).`);
+        }
+        if (!active) return;
+
+        const serverData = result.data as {
+          campaignStatus: ActiveCampaign["campaignStatus"];
+          campaignError?: string;
+          nextAttemptAt?: string | null;
+          recipientStatuses: RecipientProgress[];
+          successCount: number;
+          failedCount: number;
+          pendingCount: number;
+        };
+        const updatedCampaign = {
+          ...campaignRef.current!,
+          progress: serverData.recipientStatuses,
+          campaignStatus: serverData.campaignStatus,
+          campaignError: serverData.campaignError,
+          nextAttemptAt: serverData.nextAttemptAt,
+        };
+        campaignRef.current = updatedCampaign;
+        setActiveCampaign(updatedCampaign);
+
+        if (serverData.campaignStatus === "rate_limited") {
+          setPauseNotice(`Provider rate limit reached. The backend will resume at ${serverData.nextAttemptAt ? new Date(serverData.nextAttemptAt).toLocaleString() : "the next available retry time"}.`);
+          return;
+        }
+        if (serverData.campaignStatus === "queued" || serverData.campaignStatus === "running") {
+          if (!pauseRequested) {
+            setPauseNotice("Campaign is running on the server. It will continue if this page disconnects.");
+          }
+          return;
+        }
+
+        if (serverData.campaignStatus === "completed" && serverData.pendingCount > 0) {
+          setSending(false);
+          setBackendCampaignActive(false);
+          setPauseNotice("Campaign progress is saved, but the server did not confirm that sending started. Resume to try again.");
+          return;
+        }
+
+        const errors = serverData.recipientStatuses
+          .filter(({ status, error }) => (status === "failed" || status === "pending") && error)
+          .map(({ email, error }) => `${email}: ${error}`);
+        setSendSummary({
+          success: serverData.successCount,
+          failed: serverData.failedCount,
+          pending: serverData.pendingCount,
+          errors,
+        });
+        setEmailHistory(current => current.map(entry => (
+          entry.id === historyId
+            ? {
+                ...entry,
+                successCount: serverData.successCount,
+                failedCount: serverData.failedCount,
+                pendingCount: serverData.pendingCount,
+                recipientStatuses: serverData.recipientStatuses,
+                errors,
+              }
+            : entry
+        )));
+        setSending(false);
+        setPauseRequested(false);
+        setBackendCampaignActive(false);
+        setPauseNotice(serverData.campaignStatus === "paused"
+          ? serverData.campaignError || "Campaign paused and progress saved on the server. Resume when you are ready."
+          : "Campaign completed on the server.");
+      } catch {
+        if (active) {
+          setPauseNotice("Connection to the server was interrupted. The backend campaign continues; checking again automatically.");
+        }
+      } finally {
+        checking = false;
+      }
+    };
+
+    void pollCampaignStatus();
+    const timer = window.setInterval(() => void pollCampaignStatus(), 3000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [activeCampaign?.historyId, backendCampaignActive, logout, navigate, pauseRequested, token]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !isAdmin) return;
+    let active = true;
+    const loadCampaignTemplates = async () => {
+      try {
+        const response = await fetch(API_CONFIG.ENDPOINTS.EMAIL_CAMPAIGN_TEMPLATES, {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (response.status === 401) {
+          logout();
+          navigate("/login");
+          return;
+        }
+        const result = await response.json();
+        if (!response.ok || !result.success || !Array.isArray(result.data)) {
+          throw new Error(result.error || `Could not load email templates (${response.status}).`);
+        }
+        if (active) setCampaignTemplates(result.data);
+      } catch (error) {
+        if (active) {
+          setTemplateMessage(error instanceof Error ? error.message : "Could not load email templates.");
+        }
+      }
+    };
+    loadCampaignTemplates();
+    return () => {
+      active = false;
+    };
+  }, [isAuthenticated, isAdmin, logout, navigate, token]);
 
   // Pagination helpers
   const getRecipientPage = (entryId: string) => recipientPagination[entryId] || 1;
@@ -265,6 +539,12 @@ Trizen Academy`;
   };
 
   const handleFile = async (file: File) => {
+    if (campaignRef.current?.progress.some(
+      ({ status }) => status === "pending" || status === "failed" || status === "retrying" || status === "sending"
+    )) {
+      setUploadError("Resume or finish the pending campaign before loading a different recipient list.");
+      return;
+    }
     setUploadError(null);
     setSendSummary(null);
     setUploading(true);
@@ -282,6 +562,8 @@ Trizen Academy`;
       if (normalized.length === 0) {
         setUploadError("No valid email addresses found in the file");
       } else {
+        campaignRef.current = null;
+        setActiveCampaign(null);
         setRows(normalized);
       }
     } catch (err: any) {
@@ -348,158 +630,458 @@ Trizen Academy`;
     };
   };
 
-  const handleSendAll = async () => {
-    if (!rows.length) return;
-    setSendSummary(null);
-    setUploadError(null);
-    setSending(true);
-    const errors: string[] = [];
-    let success = 0;
-    let failed = 0;
+  const buildAttachmentData = async (): Promise<EmailAttachment[]> => {
+    const attachmentData = [...templateAttachments];
+    attachmentData.push(...await Promise.all(
+      attachments.map(async (file) => ({
+        filename: file.name,
+        content: (await fileToBase64(file)).split(",")[1],
+        contentType: file.type || "application/octet-stream",
+      }))
+    ));
 
-    // Convert user-uploaded attachments to base64
-    let attachmentData: EmailAttachment[] = [];
-    try {
-      attachmentData = await Promise.all(
-        attachments.map(async (file) => ({
-          filename: file.name,
-          content: (await fileToBase64(file)).split(",")[1], // Remove data:mime;base64, prefix
-          contentType: file.type,
-        }))
-      );
-
-      // Add header logo - either as a URL or uploaded file
-      if (useHtmlTemplate) {
-        if (useHeaderLogoUrl && headerLogoUrl.trim()) {
-          attachmentData.unshift({
-            ...(await urlToAttachment(headerLogoUrl.trim(), "header-logo.png")),
-            cid: "company-logo",
-          });
-        } else if (headerLogo) {
-          attachmentData.unshift({
-            filename: "header-logo.png",
-            content: (await fileToBase64(headerLogo)).split(",")[1],
-            contentType: headerLogo.type || "image/png",
-            cid: "company-logo",
-          });
-        }
+    if (useHtmlTemplate) {
+      if (useHeaderLogoUrl && headerLogoUrl.trim()) {
+        attachmentData.unshift({
+          ...(await urlToAttachment(headerLogoUrl.trim(), "header-logo.png")),
+          cid: "company-logo",
+        });
+      } else if (headerLogo) {
+        attachmentData.unshift({
+          filename: "header-logo.png",
+          content: (await fileToBase64(headerLogo)).split(",")[1],
+          contentType: headerLogo.type || "image/png",
+          cid: "company-logo",
+        });
       }
+    }
 
-      // Add URL-based attachments
-      if (attachmentUrls.trim()) {
-        const urls = attachmentUrls
-          .split("\n")
-          .map((url) => url.trim())
-          .filter((url) => url.length > 0);
+    if (attachmentUrls.trim()) {
+      const urls = attachmentUrls
+        .split("\n")
+        .map((url) => url.trim())
+        .filter((url) => url.length > 0);
+      attachmentData.push(...await Promise.all(urls.map((url) => urlToAttachment(url))));
+    }
 
-        attachmentData.push(...await Promise.all(urls.map((url) => urlToAttachment(url))));
+    return attachmentData;
+  };
+
+  const persistCampaignTemplate = async (
+    template: Pick<ActiveCampaign, "subject" | "message" | "isHtml" | "attachments">,
+    templateId?: string | null,
+  ) => {
+    const response = await fetch(
+      templateId
+        ? `${API_CONFIG.ENDPOINTS.EMAIL_CAMPAIGN_TEMPLATES}/${encodeURIComponent(templateId)}`
+        : API_CONFIG.ENDPOINTS.EMAIL_CAMPAIGN_TEMPLATES,
+      {
+      method: templateId ? "PUT" : "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(template),
       }
-    } catch (err) {
-      setUploadError(err instanceof Error ? err.message : "Failed to process attachments");
-      setSending(false);
+    );
+    if (response.status === 401) {
+      logout();
+      navigate("/login");
+      throw new Error("Your session expired. Please sign in again.");
+    }
+    const result = await response.json();
+    if (!response.ok || !result.success || !result.data) {
+      throw new Error(result.error || `Could not save email template (${response.status}).`);
+    }
+    setCampaignTemplates(current => [
+      result.data,
+      ...current.filter(savedTemplate => savedTemplate._id !== result.data._id),
+    ]);
+    setSelectedTemplateId(result.data._id);
+    return result.data as EmailCampaignTemplate;
+  };
+
+  const handleSelectCampaignTemplate = async (templateId: string) => {
+    setSelectedTemplateId(templateId);
+    setPreviewTemplate(null);
+    setEditingTemplateId(null);
+    setTemplateMessage("");
+    if (!templateId) {
+      setTemplateAttachments([]);
       return;
     }
 
-    const sendOne = async (row: UploadRow) => {
-      const endpoint = `${API_CONFIG.BASE_URL}/api/v1/support/send-email`;
-
-      const messageBody = useHtmlTemplate
-        ? generateHtmlEmailTemplate()
-        : emailBody;
-
-      const body = {
-        clientEmail: row.email,
-        clientName: "Student",
-        subject: emailSubject,
-        message: messageBody,
-        isHtml: useHtmlTemplate,
-        attachments: attachmentData,
-      };
-
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(body),
+    setTemplateBusy(true);
+    try {
+      const response = await fetch(`${API_CONFIG.ENDPOINTS.EMAIL_CAMPAIGN_TEMPLATES}/${encodeURIComponent(templateId)}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
-
-      if (res.status === 401) {
+      if (response.status === 401) {
         logout();
         navigate("/login");
-        throw new Error("Session expired");
+        return;
       }
-
-      if (!res.ok) {
-        const msg = await res.text();
-        throw new Error(msg || `Failed with status ${res.status}`);
+      const result = await response.json();
+      if (!response.ok || !result.success || !result.data) {
+        throw new Error(result.error || `Could not load email template (${response.status}).`);
       }
-      const data = await res.json();
-      if (!data.success) {
-        throw new Error(data.error || "Unknown error");
-      }
-    };
-
-    for (let index = 0; index < rows.length; index += 1) {
-      const row = rows[index];
-      try {
-        await sendOne(row);
-        success += 1;
-      } catch (err) {
-        failed += 1;
-        const errorMessage = err instanceof Error ? err.message : String(err);
-        errors.push(`${row.email}: ${errorMessage}`);
-
-        if (errorMessage === "Session expired") {
-          for (const remaining of rows.slice(index + 1)) {
-            failed += 1;
-            errors.push(`${remaining.email}: Not attempted because the session expired`);
-          }
-          break;
-        }
-      }
+      const template = result.data as EmailCampaignTemplate;
+      setEmailSubject(template.subject);
+      setEmailBody(template.message);
+      setUseHtmlTemplate(template.isHtml);
+      setTemplateAttachments(template.attachments || []);
+      setAttachments([]);
+      setHeaderLogo(null);
+      setHeaderLogoUrl("");
+      setUseHeaderLogoUrl(false);
+      setAttachmentUrls("");
+    } catch (error) {
+      setTemplateMessage(error instanceof Error ? error.message : "Could not load email template.");
+      setSelectedTemplateId("");
+    } finally {
+      setTemplateBusy(false);
     }
+  };
 
-    setSendSummary({ success, failed, errors });
-
-    const historyEntry = {
-      subject: emailSubject,
-      recipientCount: rows.length,
-      successCount: success,
-      failedCount: failed,
-      recipients: rows.map(r => r.email),
-      errors: errors,
-      isHtml: useHtmlTemplate,
-    };
+  const handleViewSelectedTemplate = async () => {
+    if (!selectedTemplateId) return;
+    setTemplateBusy(true);
+    setTemplateMessage("");
     try {
-      const response = await fetch(API_CONFIG.ENDPOINTS.EMAIL_CAMPAIGN_HISTORY, {
+      const response = await fetch(
+        `${API_CONFIG.ENDPOINTS.EMAIL_CAMPAIGN_TEMPLATES}/${encodeURIComponent(selectedTemplateId)}`,
+        { headers: token ? { Authorization: `Bearer ${token}` } : {} }
+      );
+      if (response.status === 401) {
+        logout();
+        navigate("/login");
+        return;
+      }
+      const result = await response.json();
+      if (!response.ok || !result.success || !result.data) {
+        throw new Error(result.error || `Could not load email template (${response.status}).`);
+      }
+      setPreviewTemplate(result.data as EmailCampaignTemplate);
+    } catch (error) {
+      setTemplateMessage(error instanceof Error ? error.message : "Could not view email template.");
+    } finally {
+      setTemplateBusy(false);
+    }
+  };
+
+  const handleEditSelectedTemplate = async () => {
+    if (!selectedTemplateId) return;
+    setTemplateBusy(true);
+    setTemplateMessage("");
+    try {
+      const response = await fetch(
+        `${API_CONFIG.ENDPOINTS.EMAIL_CAMPAIGN_TEMPLATES}/${encodeURIComponent(selectedTemplateId)}`,
+        { headers: token ? { Authorization: `Bearer ${token}` } : {} }
+      );
+      if (response.status === 401) {
+        logout();
+        navigate("/login");
+        return;
+      }
+      const result = await response.json();
+      if (!response.ok || !result.success || !result.data) {
+        throw new Error(result.error || `Could not load email template (${response.status}).`);
+      }
+      const template = result.data as EmailCampaignTemplate;
+      setEmailSubject(template.subject);
+      setEmailBody(template.message);
+      setUseHtmlTemplate(template.isHtml);
+      setTemplateAttachments(template.attachments || []);
+      setAttachments([]);
+      setHeaderLogo(null);
+      setHeaderLogoUrl("");
+      setUseHeaderLogoUrl(false);
+      setAttachmentUrls("");
+      setEditingTemplateId(template._id);
+      setPreviewTemplate(null);
+      setTemplateMessage(`Editing "${template.subject}". Save your changes using the button above.`);
+    } catch (error) {
+      setTemplateMessage(error instanceof Error ? error.message : "Could not edit email template.");
+    } finally {
+      setTemplateBusy(false);
+    }
+  };
+
+  const handleDeleteSelectedTemplate = async () => {
+    const selectedTemplate = campaignTemplates.find(template => template._id === selectedTemplateId);
+    if (!selectedTemplate || !window.confirm(`Delete the template "${selectedTemplate.subject}"?`)) return;
+
+    setTemplateBusy(true);
+    setTemplateMessage("");
+    try {
+      const response = await fetch(
+        `${API_CONFIG.ENDPOINTS.EMAIL_CAMPAIGN_TEMPLATES}/${encodeURIComponent(selectedTemplateId)}`,
+        {
+          method: "DELETE",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        }
+      );
+      if (response.status === 401) {
+        logout();
+        navigate("/login");
+        return;
+      }
+      const result = await response.json();
+      if (!response.ok || !result.success) {
+        throw new Error(result.error || `Could not delete email template (${response.status}).`);
+      }
+      setCampaignTemplates(current => current.filter(template => template._id !== selectedTemplateId));
+      setSelectedTemplateId("");
+      setTemplateAttachments([]);
+      setPreviewTemplate(null);
+      setEditingTemplateId(null);
+      setTemplateMessage(`Deleted "${selectedTemplate.subject}".`);
+    } catch (error) {
+      setTemplateMessage(error instanceof Error ? error.message : "Could not delete email template.");
+    } finally {
+      setTemplateBusy(false);
+    }
+  };
+
+  const handleSaveCurrentTemplate = async () => {
+    setTemplateBusy(true);
+    setTemplateMessage("");
+    try {
+      const saved = await persistCampaignTemplate(
+        {
+          subject: emailSubject,
+          message: emailBody,
+          isHtml: useHtmlTemplate,
+          attachments: await buildAttachmentData(),
+        },
+        editingTemplateId,
+      );
+      setTemplateAttachments(saved.attachments || []);
+      setAttachments([]);
+      setHeaderLogo(null);
+      setHeaderLogoUrl("");
+      setUseHeaderLogoUrl(false);
+      setAttachmentUrls("");
+      setEditingTemplateId(null);
+      setTemplateMessage(`Saved "${saved.subject}" as a reusable template.`);
+    } catch (error) {
+      setTemplateMessage(error instanceof Error ? error.message : "Could not save email template.");
+    } finally {
+      setTemplateBusy(false);
+    }
+  };
+
+  const handleSendAll = async () => {
+    if (sendingLock.current) return;
+    const savedCampaign = campaignRef.current;
+    const hasRecipientsToResume = savedCampaign?.progress.some(
+      ({ status }) => status === "pending" || status === "failed"
+    ) || false;
+    if (savedCampaign && !hasRecipientsToResume) return;
+    if (!savedCampaign && !rows.length) return;
+
+    sendingLock.current = true;
+    setPauseRequested(false);
+    setPauseNotice("");
+    setSendSummary(null);
+    setUploadError(null);
+    setSending(true);
+    setBackendCampaignActive(false);
+    let startRequestPending = false;
+
+    try {
+      let campaign = campaignRef.current;
+      if (!campaign) {
+        let attachmentData: EmailAttachment[];
+        try {
+          attachmentData = await buildAttachmentData();
+        } catch (error) {
+          setUploadError(error instanceof Error ? error.message : "Failed to process attachments.");
+          setSending(false);
+          return;
+        }
+
+        campaign = {
+          id: crypto.randomUUID(),
+          subject: emailSubject,
+          message: emailBody,
+          isHtml: useHtmlTemplate,
+          recipients: rows.map(({ email }) => ({ email })),
+          attachments: attachmentData,
+          progress: rows.map(({ email }) => ({ email, status: "pending" })),
+        };
+        campaignRef.current = campaign;
+        setActiveCampaign(campaign);
+      }
+
+      if (requiresCampaignComposition) {
+        if (!emailSubject.trim() || !emailBody.trim()) {
+          setUploadError("Enter the subject and message for the failed recipients before retrying.");
+          setSending(false);
+          return;
+        }
+
+        let attachmentData: EmailAttachment[];
+        try {
+          attachmentData = await buildAttachmentData();
+        } catch (error) {
+          setUploadError(error instanceof Error ? error.message : "Failed to process attachments.");
+          setSending(false);
+          return;
+        }
+
+        campaign = {
+          ...campaign,
+          subject: emailSubject.trim(),
+          message: emailBody,
+          isHtml: useHtmlTemplate,
+          attachments: attachmentData,
+        };
+        campaignRef.current = campaign;
+        setActiveCampaign(campaign);
+        setRequiresCampaignComposition(false);
+      }
+
+      try {
+        await persistCampaignTemplate(campaign, editingTemplateId);
+      } catch (error) {
+        setUploadError(`Campaign was not sent because its template could not be saved: ${error instanceof Error ? error.message : "Unknown error"}`);
+        setSending(false);
+        return;
+      }
+
+      const progress = normalizeCampaignProgressForHistory(campaign.progress);
+      const successCount = progress.filter(({ status }) => status === "sent").length;
+      const failedCount = progress.filter(({ status }) => status === "failed").length;
+      const pendingCount = progress.filter(({ status }) => status === "pending").length;
+      const errors = progress
+        .filter(({ status, error }) => (status === "failed" || status === "pending") && error)
+        .map(({ email, error }) => `${email}: ${error}`);
+      const historyEntry = {
+        campaignId: campaign.id,
+        ...(campaign.historyId ? { historyId: campaign.historyId } : {}),
+        subject: campaign.subject,
+        recipientCount: campaign.recipients.length,
+        successCount,
+        failedCount,
+        pendingCount,
+        recipients: campaign.recipients.map(({ email }) => email),
+        recipientStatuses: progress,
+        errors,
+        isHtml: campaign.isHtml,
+        message: campaign.message,
+        attachments: campaign.attachments,
+      };
+      const historyBody = JSON.stringify(historyEntry);
+      const contentSize = new Blob([JSON.stringify({ message: campaign.message, attachments: campaign.attachments })]).size;
+      if (contentSize > 7 * 1024 * 1024 || new Blob([historyBody]).size > 9 * 1024 * 1024) {
+        throw new Error("Campaign message and attachments exceed the server's resumable storage limit.");
+      }
+
+      const saveResponse = await fetch(API_CONFIG.ENDPOINTS.EMAIL_CAMPAIGN_HISTORY, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify(historyEntry),
+        body: historyBody,
       });
-      if (response.status === 401) {
+      if (saveResponse.status === 401) {
         logout();
         navigate("/login");
         throw new Error("Your session expired. Please sign in again.");
       }
-      const result = await response.json();
-      if (!response.ok || !result.success) {
-        throw new Error(result.error || `Could not save campaign history (${response.status}).`);
+      const savedResult = await saveResponse.json();
+      if (!saveResponse.ok || !savedResult.success) {
+        const error = new Error(savedResult.error || `Could not save campaign (${saveResponse.status}).`) as Error & { status?: number };
+        error.status = saveResponse.status;
+        throw error;
       }
-      setEmailHistory((current) => [toEmailHistory(result.data), ...current].slice(0, 50));
+      if (!savedResult.data.resumable) {
+        throw new Error("Campaign content could not be stored on the server, so server-side sending cannot start.");
+      }
+
+      const historyId = savedResult.data._id as string;
+      campaign = { ...campaign, historyId, progress, campaignStatus: "queued" };
+      campaignRef.current = campaign;
+      setActiveCampaign(campaign);
+      setEmailHistory(current => [
+        toEmailHistory(savedResult.data),
+        ...current.filter(entry => entry.id !== historyId),
+      ].slice(0, 50));
+
+      startRequestPending = true;
+      const action = savedCampaign?.historyId ? "resume" : "start";
+      const startResponse = await fetch(
+        `${API_CONFIG.ENDPOINTS.EMAIL_CAMPAIGN_HISTORY}/${encodeURIComponent(historyId)}/${action}`,
+        {
+          method: "POST",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        },
+      );
+      if (startResponse.status === 401) {
+        logout();
+        navigate("/login");
+        const error = new Error("Your session expired. Sign in again to start the campaign.") as Error & { status?: number };
+        error.status = 401;
+        throw error;
+      }
+      const startResult = await startResponse.json();
+      if (!startResponse.ok || !startResult.success) {
+        const error = new Error(startResult.error || `Could not start campaign (${startResponse.status}).`) as Error & { status?: number };
+        error.status = startResponse.status;
+        throw error;
+      }
+
+      startRequestPending = false;
+      setBackendCampaignActive(true);
+      setPauseNotice("Campaign is running on the server. It will continue if this page disconnects.");
       setHistoryError(null);
     } catch (error) {
-      setHistoryError(
-        `Campaign sending finished, but its history could not be saved: ${
-          error instanceof Error ? error.message : "Unknown error"
-        }`
-      );
+      const message = error instanceof Error ? error.message : "Unknown error";
+      const status = (error as Error & { status?: number }).status;
+      if (startRequestPending && !status && campaignRef.current?.historyId) {
+        setBackendCampaignActive(true);
+        setPauseNotice("Browser lost confirmation of the start request. The server may already be sending; checking its status.");
+      } else {
+        setUploadError(message);
+        setSending(false);
+      }
+    } finally {
+      sendingLock.current = false;
     }
+  };
 
-    setSending(false);
+  const handlePauseCampaign = async () => {
+    const historyId = campaignRef.current?.historyId;
+    if (!historyId) {
+      setPauseNotice("The campaign is not yet registered on the server.");
+      return;
+    }
+    setPauseRequested(true);
+    setPauseNotice("Pause requested. The server will finish the current email request before stopping.");
+    try {
+      const response = await fetch(
+        `${API_CONFIG.ENDPOINTS.EMAIL_CAMPAIGN_HISTORY}/${encodeURIComponent(historyId)}/pause`,
+        {
+          method: "POST",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        },
+      );
+      if (response.status === 401) {
+        logout();
+        navigate("/login");
+        return;
+      }
+      const result = await response.json();
+      if (!response.ok || !result.success) {
+        throw new Error(result.error || `Could not pause campaign (${response.status}).`);
+      }
+      setPauseNotice(result.message || "Pause requested. The server will finish the current email request before stopping.");
+    } catch (error) {
+      setPauseRequested(false);
+      setPauseNotice(`Pause request could not be confirmed: ${error instanceof Error ? error.message : "Server connection failed."}`);
+    }
   };
 
   const handleDownloadTemplate = () => {
@@ -522,11 +1104,25 @@ Trizen Academy`;
   };
 
   const currentStep = getStepStatus();
+  const campaignStatusCounts = activeCampaign?.progress.reduce((counts, recipient) => {
+    counts[recipient.status] += 1;
+    return counts;
+  }, { pending: 0, sending: 0, retrying: 0, sent: 0, failed: 0 });
+  const pendingCampaignRecipients = campaignStatusCounts?.pending || 0;
+  const failedCampaignRecipients = campaignStatusCounts?.failed || 0;
+  const resumableCampaignRecipients = pendingCampaignRecipients + failedCampaignRecipients;
 
   if (activeTab === 'automation') {
     return (
       <div className="mx-auto max-w-6xl space-y-6 pb-12">
         {workspaceTabs}
+        {requiresCampaignComposition && activeCampaign && (
+          <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950" role="status">
+            The original message for this older campaign was not stored. Enter the email content below, then choose
+            <strong> Retry {activeCampaign.progress.filter(({ status }) => status === "failed" || status === "pending").length} failed/pending recipients</strong>.
+            Confirmed successful recipients are excluded from the retry.
+          </div>
+        )}
         <EmailAutomation embedded />
       </div>
     );
@@ -597,6 +1193,115 @@ Trizen Academy`;
               <CardTitle className="text-lg">Compose Email</CardTitle>
             </CardHeader>
             <CardContent className="space-y-6 p-6">
+              <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+                <div className="min-w-0">
+                  <label htmlFor="saved-campaign-template" className="mb-2 block text-sm font-semibold text-gray-800">
+                    Saved email templates
+                  </label>
+                  <select
+                    id="saved-campaign-template"
+                    value={selectedTemplateId}
+                    onChange={(event) => handleSelectCampaignTemplate(event.target.value)}
+                    disabled={templateBusy || sending}
+                    className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm text-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <option value="">Choose a saved template</option>
+                    {campaignTemplates.map(template => (
+                      <option key={template._id} value={template._id}>{template.subject}</option>
+                    ))}
+                  </select>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={handleSaveCurrentTemplate}
+                  disabled={templateBusy || sending || !emailSubject.trim() || !emailBody.trim()}
+                >
+                  {templateBusy
+                    ? <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                    : <Save className="mr-2 h-4 w-4" />}
+                  {editingTemplateId ? "Save changes" : "Save as template"}
+                </Button>
+              </div>
+              {selectedTemplateId && (
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={handleViewSelectedTemplate}
+                    disabled={templateBusy || sending}
+                  >
+                    <Eye className="mr-2 h-4 w-4" /> View
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={handleEditSelectedTemplate}
+                    disabled={templateBusy || sending}
+                  >
+                    <Pencil className="mr-2 h-4 w-4" /> Edit
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={handleDeleteSelectedTemplate}
+                    disabled={templateBusy || sending}
+                    className="text-red-700 hover:text-red-800"
+                  >
+                    <Trash2 className="mr-2 h-4 w-4" /> Delete
+                  </Button>
+                  {editingTemplateId && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        setEditingTemplateId(null);
+                        setTemplateMessage("Template edit cancelled. Unsaved changes remain in the composer.");
+                      }}
+                      disabled={templateBusy || sending}
+                    >
+                      Cancel edit
+                    </Button>
+                  )}
+                </div>
+              )}
+              {previewTemplate && (
+                <section className="space-y-3 rounded-lg border border-gray-200 bg-slate-50 p-4" aria-label="Template preview">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">Template preview</p>
+                      <h3 className="mt-1 font-semibold text-gray-900">{previewTemplate.subject}</h3>
+                    </div>
+                    <Button type="button" size="sm" variant="ghost" onClick={() => setPreviewTemplate(null)}>
+                      Close
+                    </Button>
+                  </div>
+                  <p className="text-xs text-gray-500">
+                    {previewTemplate.isHtml ? "HTML email" : "Plain-text email"} · {previewTemplate.attachments.length} attachment(s)
+                  </p>
+                  <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md bg-white p-3 text-sm text-gray-700">
+                    {previewTemplate.message}
+                  </pre>
+                  {previewTemplate.attachments.length > 0 && (
+                    <ul className="list-inside list-disc text-sm text-gray-600">
+                      {previewTemplate.attachments.map((attachment, index) => (
+                        <li key={`${attachment.filename}-${index}`}>{attachment.filename}</li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+              )}
+              {templateMessage && (
+                <p className="text-sm text-blue-800" role="status">{templateMessage}</p>
+              )}
+              <p className="text-xs text-gray-500">
+                Sending a campaign also saves or updates its template by subject. Attachments are included; the complete template must be 7 MB or smaller.
+              </p>
+
               <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 transition-colors hover:border-primary/20">
                 <Label className="flex items-center gap-3 cursor-pointer">
                   <input
@@ -846,16 +1551,81 @@ Trizen Academy`;
                     </div>
                   </div>
 
-                  <div className="pt-4 border-t border-gray-100">
+                  <div className="flex flex-col gap-3 border-t border-gray-100 pt-4 sm:flex-row">
                     <Button
                       onClick={handleSendAll}
-                      disabled={sending || uploading}
-                      className="w-full bg-primary hover:bg-primary/90 text-white h-12 text-base font-bold shadow-md gap-2 rounded-xl"
+                      disabled={sending || uploading || Boolean(activeCampaign && resumableCampaignRecipients === 0)}
+                      className="h-12 flex-1 gap-2 rounded-xl bg-primary text-base font-bold text-white shadow-md hover:bg-primary/90"
                     >
                       {sending ? <Loader2 className="h-5 w-5 animate-spin" /> : <Mail className="h-5 w-5" />}
-                      {sending ? "Sending Campaign..." : `Send to ${rows.length} Recipients`}
+                      {sending
+                        ? "Sending Campaign..."
+                        : resumableCampaignRecipients > 0
+                          ? `Resume ${resumableCampaignRecipients} Pending/Failed Recipients`
+                          : activeCampaign
+                            ? "Campaign Already Processed"
+                            : `Send to ${rows.length} Recipients`}
                     </Button>
+                    {sending && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={pauseRequested}
+                        onClick={handlePauseCampaign}
+                        className="h-12 gap-2 border-amber-300 text-amber-900 hover:bg-amber-50"
+                      >
+                        {pauseRequested
+                          ? <Loader2 className="h-4 w-4 animate-spin" />
+                          : <Pause className="h-4 w-4" />}
+                        {pauseRequested ? "Pausing..." : "Pause campaign"}
+                      </Button>
+                    )}
                   </div>
+                </div>
+              )}
+
+              {pauseNotice && (
+                <p className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900" role="status">
+                  {pauseNotice}
+                </p>
+              )}
+
+              {activeCampaign && campaignStatusCounts && (
+                <div className="mt-4 rounded-xl border border-blue-200 bg-blue-50 p-4 space-y-3" aria-live="polite">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <p className="font-semibold text-blue-950">Campaign progress</p>
+                      <p className="text-sm text-blue-800">
+                        {campaignStatusCounts.sent} of {activeCampaign.progress.length} accepted by the email provider
+                      </p>
+                    </div>
+                    <span className="text-sm font-semibold text-blue-900">
+                      {Math.round((campaignStatusCounts.sent / Math.max(1, activeCampaign.progress.length)) * 100)}%
+                    </span>
+                  </div>
+                  <div className="h-2 overflow-hidden rounded-full bg-blue-100">
+                    <div
+                      className="h-full bg-blue-600 transition-all"
+                      style={{ width: `${(campaignStatusCounts.sent / Math.max(1, activeCampaign.progress.length)) * 100}%` }}
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-5">
+                    <span className="text-green-800">Sent: {campaignStatusCounts.sent}</span>
+                    <span className="text-red-800">Failed: {campaignStatusCounts.failed}</span>
+                    <span className="text-amber-800">Pending: {campaignStatusCounts.pending}</span>
+                    <span className="text-blue-800">Sending: {campaignStatusCounts.sending}</span>
+                    <span className="text-purple-800">Retrying: {campaignStatusCounts.retrying}</span>
+                  </div>
+                  {activeCampaign.campaignStatus === "rate_limited" && activeCampaign.nextAttemptAt && (
+                    <p className="text-sm font-medium text-amber-900" role="status">
+                      Provider rate limit detected. The server will retry after {new Date(activeCampaign.nextAttemptAt).toLocaleString()}.
+                    </p>
+                  )}
+                  {!sending && resumableCampaignRecipients > 0 && (
+                    <p className="text-sm text-amber-900" role="status">
+                      Campaign has {pendingCampaignRecipients} pending and {failedCampaignRecipients} failed recipient(s). Resume to retry these recipients without resending successful emails.
+                    </p>
+                  )}
                 </div>
               )}
               
@@ -864,14 +1634,18 @@ Trizen Academy`;
                   <h3 className="font-bold text-gray-900 text-lg flex items-center gap-2">
                     <CheckCircle className="h-5 w-5 text-primary" /> Campaign Summary
                   </h3>
-                  <div className="grid grid-cols-2 gap-4">
+                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
                     <div className="p-4 bg-white rounded-lg border border-green-100 shadow-sm text-center">
                       <p className="text-4xl font-black text-green-600">{sendSummary.success}</p>
-                      <p className="text-sm font-semibold text-gray-600 mt-1">Delivered</p>
+                      <p className="text-sm font-semibold text-gray-600 mt-1">Sent</p>
                     </div>
                     <div className="p-4 bg-white rounded-lg border border-red-100 shadow-sm text-center">
                       <p className="text-4xl font-black text-red-600">{sendSummary.failed}</p>
                       <p className="text-sm font-semibold text-gray-600 mt-1">Failed</p>
+                    </div>
+                    <div className="p-4 bg-white rounded-lg border border-amber-100 shadow-sm text-center">
+                      <p className="text-4xl font-black text-amber-600">{sendSummary.pending}</p>
+                      <p className="text-sm font-semibold text-gray-600 mt-1">Pending</p>
                     </div>
                   </div>
                   {sendSummary.errors.length > 0 && (
@@ -910,7 +1684,7 @@ Trizen Academy`;
                 </div>
                 <div className="flex gap-3">
                   <div className="w-5 h-5 rounded-full bg-primary/20 text-primary flex items-center justify-center font-bold shrink-0 mt-0.5 text-xs">4</div>
-                  <p>Review the processed list and hit send. Don't close the tab while sending!</p>
+                  <p>Review the processed list and start the campaign. Sending continues on the server if your browser disconnects.</p>
                 </div>
               </div>
             </CardContent>
